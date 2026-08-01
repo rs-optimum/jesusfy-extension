@@ -1,0 +1,852 @@
+// Jesusfy content script — runs on every http(s) page, top frame only.
+// Every scrap of data lives in chrome.storage.local, on this device alone.
+
+(() => {
+  'use strict';
+  if (window.top !== window) return;
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return;
+
+  const HOST = location.hostname.toLowerCase().replace(/^www\./, '');
+  if (!HOST) return;
+
+  const HEARTBEAT_SECONDS = 5;
+  const USAGE_KEEP_DAYS = 14;
+  // Gap after which returning to a site counts as a fresh visit.
+  const VISIT_GAP_MINUTES = 10;
+  const BUBBLE_LINGER_MS = 20000;
+  const CONTINUE_WAIT_SECONDS = 10;
+
+  const DEFAULT_SETTINGS = {
+    enabled: true,
+    thresholdMinutes: 1,
+    scriptureIntervalMinutes: 2,
+    overlayFrequency: 'daily', // 'always' | 'daily' | 'never'
+    blockAdult: true,
+    showTimer: true,
+    jesusSize: 'medium', // 'small' | 'medium' | 'large'
+    timerPosition: 'bottom-left', // 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
+    customBlocked: [],
+    ignoredSites: [],
+    reminderSites: []
+  };
+
+  const ACKNOWLEDGMENTS = [
+    'Your message has been received. Be at peace. ✝',
+    'Jesus has heard you. Walk in the light. ✝',
+    'Your message is kept in His heart. Do not be afraid. ✝'
+  ];
+
+  let settings = Object.assign({}, DEFAULT_SETTINGS);
+  let ui = null; // { root, shadow, wrap, img, bubble }
+  let pageBlocked = false;
+  let promptShowing = false;
+  let overlayShowing = false;
+  let scriptureTimer = null;
+  let scripturePending = false;
+  let bubbleHideTimer = null;
+
+  // ---------- little helpers ----------
+
+  const sget = (keys) => chrome.storage.local.get(keys);
+  const sset = (obj) => chrome.storage.local.set(obj);
+
+  function dayKey() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  }
+
+  function matchesList(host, list) {
+    for (const raw of list || []) {
+      const d = String(raw || '').toLowerCase().replace(/^www\./, '');
+      if (d && (host === d || host.endsWith('.' + d))) return true;
+    }
+    return false;
+  }
+
+  const isReminderSite = () => (settings.reminderSites || []).includes(HOST);
+
+  const JESUS_SIZES = { small: 64, medium: 96, large: 144 };
+  const jesusWidthPx = () => JESUS_SIZES[settings.jesusSize] || JESUS_SIZES.medium;
+
+  function whenBodyReady() {
+    return new Promise((resolve) => {
+      if (document.body) return resolve();
+      const t = setInterval(() => {
+        if (document.body) { clearInterval(t); resolve(); }
+      }, 50);
+    });
+  }
+
+  async function savePrayer(text) {
+    const data = await sget(['prayers']);
+    const prayers = data.prayers || [];
+    prayers.push({ when: new Date().toISOString(), site: HOST, text: String(text).slice(0, 2000) });
+    while (prayers.length > 200) prayers.shift();
+    await sset({ prayers });
+  }
+
+  // ---------- styles ----------
+
+  const CSS_TEXT = `
+    :host { all: initial; }
+    * { box-sizing: border-box; margin: 0; padding: 0;
+        font-family: Georgia, 'Palatino Linotype', 'Book Antiqua', 'Times New Roman', serif; }
+    .jz-hidden { display: none !important; }
+
+    .jz-wrap { position: fixed; right: 80px; bottom: 16px; z-index: 2147483647;
+      display: flex; flex-direction: column; align-items: center; width: 150px;
+      user-select: none; -webkit-user-select: none; }
+    .jz-img { width: 96px; height: auto; image-rendering: pixelated; cursor: grab;
+      filter: drop-shadow(0 6px 8px rgba(0,0,0,.45));
+      animation: jz-bob 3s ease-in-out infinite; touch-action: none; }
+    .jz-img:active { cursor: grabbing; }
+    @keyframes jz-bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+
+    .jz-bubble { position: relative; width: min(300px, calc(100vw - 24px));
+      margin-bottom: 14px; padding: 16px 22px;
+      background: linear-gradient(160deg, #f6ead0 0%, #eeddb0 45%, #e7d19b 100%);
+      border: 2px solid #7a5b2e; border-radius: 6px;
+      box-shadow: inset 0 0 18px rgba(122,91,46,.35), 0 8px 18px rgba(0,0,0,.4);
+      color: #3d2b12; font-size: 14px; line-height: 1.55; text-align: center; }
+    .jz-bubble::before, .jz-bubble::after { content: ''; position: absolute;
+      top: -7px; bottom: -7px; width: 11px;
+      background: linear-gradient(90deg, #8a6733, #c9a25e 45%, #7c5c2b);
+      border: 2px solid #5d431f; border-radius: 6px; }
+    .jz-bubble::before { left: -9px; }
+    .jz-bubble::after { right: -9px; }
+    .jz-tail { position: absolute; bottom: -8px; left: 50%; width: 14px; height: 14px;
+      transform: translateX(-50%) rotate(45deg); background: #e7d19b;
+      border-right: 2px solid #7a5b2e; border-bottom: 2px solid #7a5b2e; }
+    .jz-bubble-text { white-space: pre-line; }
+    .jz-ref { display: block; margin-top: 8px; font-style: italic; font-size: 12.5px;
+      color: #6b4d22; letter-spacing: 1px; }
+
+    .jz-btn-row { display: flex; gap: 12px; margin-top: 14px; justify-content: center; }
+    .jz-btn { font: inherit; font-size: 14px; padding: 6px 24px; cursor: pointer;
+      color: #f7ecd2; background: linear-gradient(180deg, #8a6733, #6b4d22);
+      border: 2px solid #4a3416; border-radius: 4px; box-shadow: 0 2px 0 #3a2810;
+      letter-spacing: 1px; }
+    .jz-btn:hover { filter: brightness(1.15); }
+    .jz-btn:active { transform: translateY(1px); }
+    .jz-btn[disabled] { opacity: .45; cursor: default; }
+    .jz-btn[disabled]:hover { filter: none; }
+
+    .jz-overlay { position: fixed; inset: 0; z-index: 2147483647;
+      display: flex; align-items: center; justify-content: center; padding: 28px;
+      background: radial-gradient(ellipse at center, rgba(26,17,6,.94), rgba(9,5,2,.985));
+      animation: jz-fade .5s ease; }
+    @keyframes jz-fade { from { opacity: 0; } }
+
+    .jz-scrollwrap { position: relative; width: min(560px, 94vw); }
+    .jz-rod { position: absolute; left: -16px; right: -16px; height: 18px; z-index: 1;
+      background: linear-gradient(180deg, #9a7439, #cfa763 45%, #7c5c2b);
+      border: 2px solid #4a3416; border-radius: 9px;
+      box-shadow: 0 4px 10px rgba(0,0,0,.5); }
+    .jz-rod-top { top: -9px; }
+    .jz-rod-bottom { bottom: -9px; }
+    .jz-scroll { max-height: 84vh; overflow-y: auto; padding: 40px 42px 34px;
+      background:
+        repeating-linear-gradient(0deg, rgba(122,91,46,.06) 0 2px, transparent 2px 5px),
+        linear-gradient(165deg, #f6ead0 0%, #eeddb0 50%, #e3cd96 100%);
+      border: 3px solid #6d5124; border-radius: 8px; text-align: center;
+      color: #3a2a10; font-size: 15px; line-height: 1.6;
+      box-shadow: inset 0 0 60px rgba(109,81,36,.45), 0 24px 60px rgba(0,0,0,.6); }
+    .jz-big-img { width: 120px; height: auto; image-rendering: pixelated;
+      filter: drop-shadow(0 0 24px rgba(246,201,69,.55)); }
+    .jz-title { font-size: 26px; letter-spacing: 5px; font-variant: small-caps;
+      margin: 12px 0 4px; color: #4a3210; text-shadow: 0 1px 0 #fff3d0; }
+    .jz-divider { margin: 14px auto; width: 55%; border: 0;
+      border-top: 2px solid rgba(109,81,36,.45); }
+    .jz-word { margin: 0 auto; max-width: 42ch; }
+    .jz-verse { margin: 10px auto 0; max-width: 44ch; font-style: italic; font-size: 14px;
+      color: #5d431f; }
+    .jz-msgbox { margin-top: 16px; text-align: left; }
+    .jz-msgbox label { display: block; text-align: center; font-variant: small-caps;
+      letter-spacing: 2px; margin-bottom: 6px; color: #5d431f; }
+    .jz-textarea { width: 100%; min-height: 72px; padding: 10px; font: inherit;
+      font-size: 14px; color: #3a2a10; background: rgba(255,248,225,.8);
+      border: 2px solid #7a5b2e; border-radius: 4px; resize: vertical; }
+    .jz-msg-actions { text-align: center; margin-top: 8px; }
+    .jz-ack { font-style: italic; margin-top: 10px; text-align: center; color: #5d431f; }
+    .jz-count { margin-top: 16px; font-size: 13px; color: #6b4d22; letter-spacing: 1px; }
+
+    .jz-timer { position: fixed; z-index: 2147483647;
+      padding: 5px 13px; font-size: 12.5px; letter-spacing: 1px; color: #3d2b12;
+      background: linear-gradient(160deg, #f6ead0, #e7d19b);
+      border: 2px solid #7a5b2e; border-radius: 999px;
+      box-shadow: inset 0 0 8px rgba(122,91,46,.3), 0 4px 10px rgba(0,0,0,.35);
+      user-select: none; -webkit-user-select: none; cursor: default; }
+    .jz-timer.jz-over { color: #9c3c34; font-weight: bold; }
+  `;
+
+  function guardKeys(shadow) {
+    // Keep keystrokes inside our UI — otherwise the page's hotkey handlers
+    // (YouTube, Reddit, etc.) react while typing in the prayer box.
+    for (const type of ['keydown', 'keyup', 'keypress']) {
+      shadow.addEventListener(type, (e) => e.stopPropagation());
+    }
+  }
+
+  function applyStyles(shadow) {
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(CSS_TEXT);
+      shadow.adoptedStyleSheets = [sheet];
+    } catch (e) {
+      const st = document.createElement('style');
+      st.textContent = CSS_TEXT;
+      shadow.appendChild(st);
+    }
+  }
+
+  // ---------- the companion ----------
+
+  function ensureJesus() {
+    if (ui && ui.root.isConnected) return ui;
+    const root = document.createElement('jesusfy-root');
+    root.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;';
+    const shadow = root.attachShadow({ mode: 'open' });
+    applyStyles(shadow);
+    guardKeys(shadow);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'jz-wrap';
+
+    const bubble = document.createElement('div');
+    bubble.className = 'jz-bubble jz-hidden';
+
+    const img = document.createElement('img');
+    img.className = 'jz-img';
+    img.alt = 'Jesus';
+    img.draggable = false;
+    img.src = chrome.runtime.getURL('assets/jesus.png');
+    img.style.width = jesusWidthPx() + 'px';
+    img.title = 'Drag me around. Double-click to hide me until your next visit.';
+
+    wrap.appendChild(bubble);
+    wrap.appendChild(img);
+    shadow.appendChild(wrap);
+    (document.body || document.documentElement).appendChild(root);
+
+    ui = { root, shadow, wrap, img, bubble };
+    makeDraggable(wrap, img);
+    restorePosition(wrap);
+
+    img.addEventListener('dblclick', () => {
+      if (!promptShowing && !overlayShowing) wrap.classList.add('jz-hidden');
+    });
+    return ui;
+  }
+
+  function removeJesus() {
+    if (ui) { ui.root.remove(); ui = null; }
+  }
+
+  // ---------- the on-page timer chip ----------
+
+  let timerUi = null;
+  let timerHidden = false;
+
+  function fmtDuration(s) {
+    return s < 60 ? Math.round(s) + 's' : Math.round(s / 60) + ' min';
+  }
+
+  function applyTimerPosition(chip) {
+    const pos = settings.timerPosition || 'bottom-left';
+    chip.style.top = pos.indexOf('top') === 0 ? '12px' : 'auto';
+    chip.style.bottom = pos.indexOf('bottom') === 0 ? '12px' : 'auto';
+    chip.style.left = pos.indexOf('left') > 0 ? '12px' : 'auto';
+    chip.style.right = pos.indexOf('right') > 0 ? '12px' : 'auto';
+  }
+
+  function ensureTimer() {
+    if (timerUi && timerUi.root.isConnected) return timerUi;
+    const root = document.createElement('jesusfy-timer');
+    root.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;';
+    const shadow = root.attachShadow({ mode: 'open' });
+    applyStyles(shadow);
+    const chip = document.createElement('div');
+    chip.className = 'jz-timer';
+    chip.title = 'Time on ' + HOST + ' today. Double-click to hide until the next page load.';
+    chip.addEventListener('dblclick', () => { timerHidden = true; removeTimer(); });
+    applyTimerPosition(chip);
+    shadow.appendChild(chip);
+    (document.body || document.documentElement).appendChild(root);
+    timerUi = { root, chip };
+    return timerUi;
+  }
+
+  function removeTimer() {
+    if (timerUi) { timerUi.root.remove(); timerUi = null; }
+  }
+
+  function updateTimer(seconds) {
+    if (!settings.showTimer || timerHidden || pageBlocked) { removeTimer(); return; }
+    const t = ensureTimer();
+    const limitSec = Math.max(1, Number(settings.thresholdMinutes) || 1) * 60;
+    t.chip.textContent = '✝ ' + fmtDuration(seconds) + ' today';
+    t.chip.classList.toggle('jz-over', seconds >= limitSec);
+  }
+
+  function setPos(x, y) {
+    if (!ui) return;
+    const maxX = Math.max(0, window.innerWidth - 110);
+    const maxY = Math.max(0, window.innerHeight - 150);
+    x = Math.min(Math.max(-30, x), maxX);
+    y = Math.min(Math.max(0, y), maxY);
+    ui.wrap.style.left = x + 'px';
+    ui.wrap.style.top = y + 'px';
+    ui.wrap.style.right = 'auto';
+    ui.wrap.style.bottom = 'auto';
+  }
+
+  async function restorePosition(wrap) {
+    try {
+      const data = await sget(['jesusPos']);
+      if (data.jesusPos && typeof data.jesusPos.x === 'number') {
+        setPos(data.jesusPos.x, data.jesusPos.y);
+      }
+    } catch (e) { /* default corner is fine */ }
+  }
+
+  function makeDraggable(wrap, handle) {
+    let sx = 0, sy = 0, ox = 0, oy = 0, dragging = false, moved = false;
+    handle.addEventListener('pointerdown', (e) => {
+      dragging = true; moved = false;
+      sx = e.clientX; sy = e.clientY;
+      const r = wrap.getBoundingClientRect();
+      ox = r.left; oy = r.top;
+      try { handle.setPointerCapture(e.pointerId); } catch (err) {}
+      e.preventDefault();
+    });
+    handle.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - sx, dy = e.clientY - sy;
+      if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+      if (moved) setPos(ox + dx, oy + dy);
+    });
+    const stop = async () => {
+      if (!dragging) return;
+      dragging = false;
+      if (moved && ui) {
+        const r = ui.wrap.getBoundingClientRect();
+        try { await sset({ jesusPos: { x: r.left, y: r.top } }); } catch (e) {}
+      }
+    };
+    handle.addEventListener('pointerup', stop);
+    handle.addEventListener('pointercancel', stop);
+  }
+
+  // ---------- speech bubble ----------
+
+  function clearBubbleTimer() {
+    if (bubbleHideTimer) { clearTimeout(bubbleHideTimer); bubbleHideTimer = null; }
+  }
+
+  function bubbleBase() {
+    const { wrap, bubble } = ensureJesus();
+    wrap.classList.remove('jz-hidden');
+    clearBubbleTimer();
+    bubble.innerHTML = '';
+    const tail = document.createElement('i');
+    tail.className = 'jz-tail';
+    bubble.appendChild(tail);
+    bubble.classList.remove('jz-hidden');
+    return bubble;
+  }
+
+  function showBubbleText(text, ref, lingerMs) {
+    const bubble = bubbleBase();
+    const p = document.createElement('div');
+    p.className = 'jz-bubble-text';
+    p.textContent = text;
+    bubble.appendChild(p);
+    if (ref) {
+      const r = document.createElement('span');
+      r.className = 'jz-ref';
+      r.textContent = '— ' + ref;
+      bubble.appendChild(r);
+    }
+    if (lingerMs) {
+      bubbleHideTimer = setTimeout(() => bubble.classList.add('jz-hidden'), lingerMs);
+    }
+  }
+
+  function askInBubble(text, labels) {
+    return new Promise((resolve) => {
+      const bubble = bubbleBase();
+      const p = document.createElement('div');
+      p.className = 'jz-bubble-text';
+      p.textContent = text;
+      bubble.appendChild(p);
+      const row = document.createElement('div');
+      row.className = 'jz-btn-row';
+      for (const label of labels) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'jz-btn';
+        b.textContent = label;
+        b.addEventListener('click', () => resolve(label), { once: true });
+        row.appendChild(b);
+      }
+      bubble.appendChild(row);
+    });
+  }
+
+  // ---------- prayer box (shared by overlays) ----------
+
+  function buildPrayerBox() {
+    const box = document.createElement('div');
+    box.className = 'jz-msgbox';
+
+    const label = document.createElement('label');
+    label.textContent = 'Send Jesus a message';
+    const ta = document.createElement('textarea');
+    ta.className = 'jz-textarea';
+    ta.placeholder = 'Write whatever is on your heart…';
+    const actions = document.createElement('div');
+    actions.className = 'jz-msg-actions';
+    const send = document.createElement('button');
+    send.type = 'button';
+    send.className = 'jz-btn';
+    send.textContent = 'Send to Jesus';
+    actions.appendChild(send);
+
+    box.appendChild(label);
+    box.appendChild(ta);
+    box.appendChild(actions);
+
+    send.addEventListener('click', async () => {
+      const text = ta.value.trim();
+      if (!text) return;
+      send.disabled = true;
+      try { await savePrayer(text); } catch (e) {}
+      const ack = document.createElement('div');
+      ack.className = 'jz-ack';
+      ack.textContent = ACKNOWLEDGMENTS[Math.floor(Math.random() * ACKNOWLEDGMENTS.length)];
+      box.innerHTML = '';
+      box.appendChild(ack);
+    });
+    return box;
+  }
+
+  // ---------- scroll overlay chrome ----------
+
+  let savedOverflow = null;
+  function lockScroll(lock) {
+    const el = document.documentElement;
+    if (lock) {
+      if (savedOverflow === null) savedOverflow = el.style.overflow || '';
+      el.style.overflow = 'hidden';
+    } else if (savedOverflow !== null) {
+      el.style.overflow = savedOverflow;
+      savedOverflow = null;
+    }
+  }
+
+  function buildScrollOverlay() {
+    const overlay = document.createElement('div');
+    overlay.className = 'jz-overlay';
+    const scrollwrap = document.createElement('div');
+    scrollwrap.className = 'jz-scrollwrap';
+    const rodTop = document.createElement('i');
+    rodTop.className = 'jz-rod jz-rod-top';
+    const rodBottom = document.createElement('i');
+    rodBottom.className = 'jz-rod jz-rod-bottom';
+    const scroll = document.createElement('div');
+    scroll.className = 'jz-scroll';
+    scrollwrap.appendChild(rodTop);
+    scrollwrap.appendChild(scroll);
+    scrollwrap.appendChild(rodBottom);
+    overlay.appendChild(scrollwrap);
+    return { overlay, scroll };
+  }
+
+  function el(tag, className, text) {
+    const n = document.createElement(tag);
+    if (className) n.className = className;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  function bigJesusImg() {
+    const img = el('img', 'jz-big-img');
+    img.alt = 'Jesus';
+    img.src = chrome.runtime.getURL('assets/jesus.png');
+    return img;
+  }
+
+  // ---------- the love overlay (reminder scroll) ----------
+
+  function showLoveOverlay() {
+    return new Promise((resolve) => {
+      if (overlayShowing) return resolve();
+      overlayShowing = true;
+      const { shadow } = ensureJesus();
+      const { overlay, scroll } = buildScrollOverlay();
+
+      scroll.appendChild(bigJesusImg());
+      scroll.appendChild(el('h1', 'jz-title', 'Jesus Loves You'));
+      scroll.appendChild(el('hr', 'jz-divider'));
+      scroll.appendChild(el('p', 'jz-word',
+        'My child, you have spent a long time on ' + HOST + ' today. ' +
+        'Whatever you are looking for here, know that you are already loved beyond measure. ' +
+        'Lay down your burden — give your power to Jesus, and you will find rest.'));
+      const s = JESUSFY_SCRIPTURES[0];
+      scroll.appendChild(el('p', 'jz-verse', '“' + s.text + '” — ' + s.ref));
+      scroll.appendChild(el('hr', 'jz-divider'));
+      scroll.appendChild(buildPrayerBox());
+
+      const count = el('div', 'jz-count');
+      const actions = el('div', 'jz-msg-actions');
+      const cont = el('button', 'jz-btn', 'Continue');
+      cont.type = 'button';
+      cont.disabled = true;
+      actions.appendChild(cont);
+      scroll.appendChild(count);
+      scroll.appendChild(actions);
+
+      let remaining = CONTINUE_WAIT_SECONDS;
+      count.textContent = 'You can continue in ' + remaining + '…';
+      const tick = setInterval(() => {
+        remaining -= 1;
+        if (remaining > 0) {
+          count.textContent = 'You can continue in ' + remaining + '…';
+        } else {
+          clearInterval(tick);
+          count.textContent = 'The way is open.';
+          cont.disabled = false;
+        }
+      }, 1000);
+
+      cont.addEventListener('click', () => {
+        overlay.remove();
+        lockScroll(false);
+        overlayShowing = false;
+        resolve();
+      }, { once: true });
+
+      shadow.appendChild(overlay);
+      lockScroll(true);
+      const ta = scroll.querySelector('.jz-textarea');
+      if (ta) setTimeout(() => { try { ta.focus(); } catch (e) {} }, 80);
+    });
+  }
+
+  // ---------- the hard block (adult sites) ----------
+
+  function blockPage() {
+    if (pageBlocked) return;
+    pageBlocked = true;
+    console.info('[Jesusfy] Blocking ' + HOST + '.');
+    removeJesus();
+    removeTimer();
+    try { window.stop(); } catch (e) {}
+
+    const root = document.createElement('jesusfy-block');
+    root.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;';
+    const shadow = root.attachShadow({ mode: 'open' });
+    applyStyles(shadow);
+    guardKeys(shadow);
+
+    const { overlay, scroll } = buildScrollOverlay();
+    overlay.style.background = 'rgba(9,5,2,0.99)';
+
+    scroll.appendChild(bigJesusImg());
+    scroll.appendChild(el('h1', 'jz-title', 'Turn Back, Beloved Child'));
+    scroll.appendChild(el('hr', 'jz-divider'));
+    scroll.appendChild(el('p', 'jz-word',
+      'This place would dim the light inside you. Jesus loves you far too much ' +
+      'to watch you wander here. You are stronger than this moment — ' +
+      'give your struggle to Him, and be free.'));
+    const s = JESUSFY_SCRIPTURES[1] || JESUSFY_SCRIPTURES[0];
+    scroll.appendChild(el('p', 'jz-verse', '“' + s.text + '” — ' + s.ref));
+    scroll.appendChild(el('hr', 'jz-divider'));
+    scroll.appendChild(buildPrayerBox());
+
+    const actions = el('div', 'jz-msg-actions');
+    actions.style.marginTop = '16px';
+    const leave = el('button', 'jz-btn', 'Deliver me from temptation');
+    leave.type = 'button';
+    leave.addEventListener('click', () => {
+      try { location.replace('https://www.google.com'); }
+      catch (e) { location.href = 'https://www.google.com'; }
+    });
+    actions.appendChild(leave);
+    scroll.appendChild(actions);
+
+    shadow.appendChild(overlay);
+    const ta = scroll.querySelector('.jz-textarea');
+    if (ta) setTimeout(() => { try { ta.focus(); } catch (e) {} }, 80);
+
+    const attach = () => {
+      if (!root.isConnected && document.documentElement) {
+        document.documentElement.appendChild(root);
+      }
+      if (document.documentElement) {
+        document.documentElement.style.overflow = 'hidden';
+      }
+    };
+    attach();
+
+    // Keep the page from removing the overlay.
+    try {
+      new MutationObserver(attach).observe(document.documentElement, { childList: true });
+    } catch (e) {}
+    setInterval(attach, 1500);
+  }
+
+  // ---------- scriptures ----------
+
+  function startScriptures() {
+    if (scriptureTimer) return;
+    const minutes = Math.max(0.2, Number(settings.scriptureIntervalMinutes) || 2);
+    scriptureTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') speakScripture();
+      else scripturePending = true;
+    }, minutes * 60 * 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && scripturePending) {
+        scripturePending = false;
+        speakScripture();
+      }
+    });
+  }
+
+  async function speakScripture() {
+    if (promptShowing || overlayShowing) return;
+    if (!JESUSFY_SCRIPTURES.length) return;
+    let idx = 0;
+    try {
+      const data = await sget(['scriptureIdx']);
+      idx = (Number(data.scriptureIdx) || 0) % JESUSFY_SCRIPTURES.length;
+      await sset({ scriptureIdx: idx + 1 });
+    } catch (e) {}
+    const s = JESUSFY_SCRIPTURES[idx];
+    showBubbleText('“' + s.text + '”', s.ref, BUBBLE_LINGER_MS);
+  }
+
+  // ---------- the intervention ----------
+
+  async function runPromptFlow() {
+    promptShowing = true;
+    const first = await askInBubble(
+      'Hey, looks like ur using this website for often, is this an issue for you?',
+      ['Yes', 'No']
+    );
+    if (first !== 'Yes') {
+      await markAnswered('no');
+      showBubbleText('No worries. I will be nearby if you need me.', null, 6000);
+      promptShowing = false;
+      setTimeout(() => { if (!isReminderSite() && !promptShowing && !overlayShowing) removeJesus(); }, 6500);
+      return;
+    }
+
+    const second = await askInBubble(
+      'Should we start reminding you about me on this website?',
+      ['Yes', 'No']
+    );
+    if (second !== 'Yes') {
+      await markAnswered('no-reminders');
+      showBubbleText('That is okay. Take care, and remember that you are loved.', null, 6000);
+      promptShowing = false;
+      setTimeout(() => { if (!isReminderSite() && !promptShowing && !overlayShowing) removeJesus(); }, 6500);
+      return;
+    }
+
+    // Add this site to the reminder list.
+    try {
+      const data = await sget(['settings', 'promptState']);
+      settings = Object.assign({}, DEFAULT_SETTINGS, data.settings || {});
+      if (!settings.reminderSites.includes(HOST)) settings.reminderSites.push(HOST);
+      const ps = data.promptState || {};
+      const st = ps[HOST] || {};
+      st.answer = 'reminders';
+      st.lastAnsweredDate = dayKey();
+      st.lastOverlayDate = dayKey();
+      ps[HOST] = st;
+      await sset({ settings, promptState: ps });
+    } catch (e) {}
+
+    ui && ui.bubble.classList.add('jz-hidden');
+    promptShowing = false;
+    await showLoveOverlay();
+    showBubbleText('I am with you always. Walk on.', null, 8000);
+    startScriptures();
+  }
+
+  async function markAnswered(answer) {
+    try {
+      const data = await sget(['promptState']);
+      const ps = data.promptState || {};
+      const st = ps[HOST] || {};
+      st.lastAnsweredDate = dayKey();
+      st.answer = answer;
+      ps[HOST] = st;
+      await sset({ promptState: ps });
+    } catch (e) {}
+  }
+
+  async function evaluate(todaySeconds) {
+    if (promptShowing || overlayShowing) return;
+    if (isReminderSite()) return;
+    if (todaySeconds < Math.max(1, Number(settings.thresholdMinutes) || 1) * 60) return;
+
+    // Only an actual answer silences the prompt for the day — never a failed
+    // attempt to show it (that used to suppress it until tomorrow).
+    const data = await sget(['promptState']);
+    const st = (data.promptState || {})[HOST] || {};
+    if (st.lastAnsweredDate === dayKey()) return;
+    console.info('[Jesusfy] Daily limit reached on ' + HOST + ' — asking.');
+    runPromptFlow();
+  }
+
+  // ---------- time tracking ----------
+
+  function startHeartbeat() {
+    setInterval(async () => {
+      if (pageBlocked) return;
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const data = await sget(['usage', 'sessions']);
+
+        // Keep the visit alive while the page is on screen, so in-site
+        // navigation is never mistaken for a fresh arrival.
+        const sessions = data.sessions || {};
+        const now = Date.now();
+        for (const h of Object.keys(sessions)) {
+          if (now - sessions[h] > 2 * 24 * 60 * 60 * 1000) delete sessions[h];
+        }
+        sessions[HOST] = now;
+
+        // Time only counts while the window is actually focused.
+        if (!document.hasFocus()) {
+          await sset({ sessions });
+          updateTimer((((data.usage || {})[dayKey()] || {})[HOST]) || 0);
+          return;
+        }
+
+        const today = dayKey();
+        const usage = data.usage || {};
+        const days = Object.keys(usage).sort();
+        while (days.length > USAGE_KEEP_DAYS) delete usage[days.shift()];
+        const dayUsage = usage[today] = usage[today] || {};
+        dayUsage[HOST] = (dayUsage[HOST] || 0) + HEARTBEAT_SECONDS;
+        await sset({ usage, sessions });
+        updateTimer(dayUsage[HOST]);
+        console.debug('[Jesusfy] ' + HOST + ': ' + dayUsage[HOST] + 's today (limit ' +
+          Math.max(1, Number(settings.thresholdMinutes) || 1) * 60 + 's)');
+        await evaluate(dayUsage[HOST]);
+      } catch (e) {
+        // Extension was reloaded mid-flight; this page's script sleeps in peace.
+      }
+    }, HEARTBEAT_SECONDS * 1000);
+  }
+
+  // ---------- reminder-site arrival ----------
+
+  async function onReminderSiteLoad() {
+    ensureJesus();
+    startScriptures();
+
+    const freq = settings.overlayFrequency;
+    if (freq === 'never') return;
+    try {
+      const data = await sget(['promptState', 'sessions']);
+      const sessions = data.sessions || {};
+      const lastSeen = Number(sessions[HOST]) || 0;
+      const sameVisit = Date.now() - lastSeen < VISIT_GAP_MINUTES * 60 * 1000;
+      sessions[HOST] = Date.now();
+
+      const ps = data.promptState || {};
+      const st = ps[HOST] || {};
+      const today = dayKey();
+      const show = freq === 'daily'
+        ? st.lastOverlayDate !== today
+        : !sameVisit; // 'always' = each fresh visit, never in-site navigation
+      if (!show) { await sset({ sessions }); return; }
+
+      st.lastOverlayDate = today;
+      ps[HOST] = st;
+      await sset({ promptState: ps, sessions });
+    } catch (e) { return; }
+    await showLoveOverlay();
+  }
+
+  // ---------- main ----------
+
+  function isBlockedNow() {
+    return (settings.blockAdult && jesusfyIsAdultHost(HOST)) ||
+      matchesList(HOST, settings.customBlocked);
+  }
+
+  // If the site's time today is already past the limit, ask right away
+  // instead of waiting for the first heartbeat.
+  async function evaluateNow() {
+    try {
+      const data = await sget(['usage']);
+      const todaySeconds = ((data.usage || {})[dayKey()] || {})[HOST] || 0;
+      updateTimer(todaySeconds);
+      if (todaySeconds > 0) await evaluate(todaySeconds);
+    } catch (e) {}
+  }
+
+  async function main() {
+    try {
+      const data = await sget(['settings']);
+      settings = Object.assign({}, DEFAULT_SETTINGS, data.settings || {});
+    } catch (e) { return; }
+
+    // Let the popup ask how things stand here, and summon Jesus on demand.
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'jesusfy-status') {
+        sendResponse({
+          alive: true,
+          host: HOST,
+          version: (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '?',
+          blocked: pageBlocked,
+          enabled: !!settings.enabled,
+          ignored: matchesList(HOST, settings.ignoredSites),
+          reminder: isReminderSite()
+        });
+      } else if (msg.type === 'jesusfy-summon') {
+        if (!pageBlocked && !promptShowing && !overlayShowing) runPromptFlow();
+        sendResponse({ ok: true });
+      }
+    });
+
+    // React to settings saved from the popup — including blocking this very
+    // tab the moment the site is added to a block list.
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || !changes.settings) return;
+      settings = Object.assign({}, DEFAULT_SETTINGS, changes.settings.newValue || {});
+      if (isBlockedNow()) blockPage();
+      if (!settings.showTimer) removeTimer();
+      if (timerUi) applyTimerPosition(timerUi.chip);
+      if (ui) ui.img.style.width = jesusWidthPx() + 'px';
+    });
+
+    if (isBlockedNow()) { blockPage(); return; }
+
+    const version = (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '?';
+    if (!settings.enabled) {
+      console.info('[Jesusfy] v' + version + ' — disabled in settings, resting.');
+      return;
+    }
+    if (matchesList(HOST, settings.ignoredSites)) {
+      console.info('[Jesusfy] v' + version + ' — ' + HOST + ' is on the ignored list.');
+      return;
+    }
+
+    console.info('[Jesusfy] v' + version + ' watching ' + HOST +
+      ' (limit ' + settings.thresholdMinutes + ' min/day).');
+    await whenBodyReady();
+    startHeartbeat();
+    if (isReminderSite()) { await onReminderSiteLoad(); return; }
+    await evaluateNow();
+  }
+
+  main();
+})();

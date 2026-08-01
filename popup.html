@@ -1,0 +1,96 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Jesusfy</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="assets/jesus.png" class="hero" alt="Jesus">
+    <h1>Jesusfy</h1>
+    <p class="tagline">He watches over your browsing</p>
+  </header>
+
+  <section>
+    <h2>This Page</h2>
+    <p id="current-status" class="hint">Looking…</p>
+    <button id="summon" class="wide">Summon Jesus here</button>
+  </section>
+
+  <section>
+    <h2>Today's Browsing</h2>
+    <ul id="usage-list" class="plain-list"></ul>
+  </section>
+
+  <section>
+    <h2>Settings</h2>
+    <label class="row"><span>Companion enabled</span><input type="checkbox" id="enabled"></label>
+    <label class="row"><span>Daily limit (minutes / day)</span><input type="number" id="threshold" min="1" max="600"></label>
+    <label class="row"><span>Scripture every (minutes)</span><input type="number" id="interval" min="1" max="120"></label>
+    <label class="row"><span>Reminder scroll appears</span>
+      <select id="overlayFrequency">
+        <option value="always">Every visit</option>
+        <option value="daily">Once a day</option>
+        <option value="never">Never</option>
+      </select>
+    </label>
+    <label class="row"><span>Shield against adult sites</span><input type="checkbox" id="blockAdult"></label>
+    <label class="row"><span>On-page timer</span><input type="checkbox" id="showTimer"></label>
+    <label class="row"><span>Timer corner</span>
+      <select id="timerPosition">
+        <option value="top-left">Top left</option>
+        <option value="top-right">Top right</option>
+        <option value="bottom-left">Bottom left</option>
+        <option value="bottom-right">Bottom right</option>
+      </select>
+    </label>
+    <label class="row"><span>Jesus size</span>
+      <select id="jesusSize">
+        <option value="small">Small</option>
+        <option value="medium">Medium</option>
+        <option value="large">Large</option>
+      </select>
+    </label>
+  </section>
+
+  <section>
+    <h2>Reminder Sites</h2>
+    <p class="hint">Where Jesus stays on the page and shares scripture.</p>
+    <ul id="reminder-list" class="site-list"></ul>
+  </section>
+
+  <section>
+    <h2>Blocked Sites</h2>
+    <p class="hint">Your own additions to the shield.</p>
+    <div class="add-row">
+      <input id="blocked-input" type="text" placeholder="example.com">
+      <button id="blocked-add">Block</button>
+    </div>
+    <ul id="blocked-list" class="site-list"></ul>
+  </section>
+
+  <section>
+    <h2>Ignored Sites</h2>
+    <p class="hint">Jesus will never bother you here.</p>
+    <div class="add-row">
+      <input id="ignored-input" type="text" placeholder="example.com">
+      <button id="ignored-add">Ignore</button>
+    </div>
+    <ul id="ignored-list" class="site-list"></ul>
+  </section>
+
+  <section>
+    <h2>Prayer Journal</h2>
+    <ul id="prayer-list" class="plain-list"></ul>
+    <button id="prayers-clear" class="wide">Clear the journal</button>
+  </section>
+
+  <section>
+    <a class="btn-link" href="https://discord.gg/Eva8x9wp4d" target="_blank" rel="noreferrer">✝ Join the Discord</a>
+  </section>
+
+  <footer>Everything is stored on your own device. Amen.</footer>
+  <script src="popup.js"></script>
+</body>
+</html>
