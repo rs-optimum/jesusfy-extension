@@ -12,6 +12,11 @@
     <p class="tagline">He watches over your browsing</p>
   </header>
 
+  <section id="incognito-note" class="notice" hidden>
+    <p>🕯 Jesus cannot walk in your incognito windows yet — no timer, no reminders, and the shield is down there. Flip on “Allow in Incognito” to let him in.</p>
+    <button id="incognito-open" class="wide">Let him into incognito</button>
+  </section>
+
   <section>
     <h2>This Page</h2>
     <p id="current-status" class="hint">Looking…</p>
@@ -19,7 +24,9 @@
   </section>
 
   <section>
-    <h2>Today's Browsing</h2>
+    <h2>Today's Browsing <span id="usage-total" class="total"></span></h2>
+    <p class="hint">“Untrack” forgets a site's recorded time and adds it to the
+      ignored list, so Jesus leaves it alone from now on.</p>
     <ul id="usage-list" class="plain-list"></ul>
   </section>
 
@@ -35,8 +42,10 @@
         <option value="never">Never</option>
       </select>
     </label>
+    <label class="row"><span>Scroll returns after (min, 0 = off)</span><input type="number" id="overlayRepeat" min="0" max="240"></label>
     <label class="row"><span>Shield against adult sites</span><input type="checkbox" id="blockAdult"></label>
     <label class="row"><span>On-page timer</span><input type="checkbox" id="showTimer"></label>
+    <label class="row"><span>Sound effects</span><input type="checkbox" id="sounds"></label>
     <label class="row"><span>Timer corner</span>
       <select id="timerPosition">
         <option value="top-left">Top left</option>
@@ -52,11 +61,13 @@
         <option value="large">Large</option>
       </select>
     </label>
+    <button id="reset-position" class="wide">Send Jesus back to his corner</button>
   </section>
 
   <section>
     <h2>Reminder Sites</h2>
-    <p class="hint">Where Jesus stays on the page and shares scripture.</p>
+    <p class="hint">Where Jesus stays on the page and shares scripture. The number
+      is how many times you have walked past his scroll there.</p>
     <ul id="reminder-list" class="site-list"></ul>
   </section>
 
@@ -72,7 +83,8 @@
 
   <section>
     <h2>Ignored Sites</h2>
-    <p class="hint">Jesus will never bother you here.</p>
+    <p class="hint">Jesus will never bother you here. Your own machine
+      (localhost and 127.0.0.1) is always on this list.</p>
     <div class="add-row">
       <input id="ignored-input" type="text" placeholder="example.com">
       <button id="ignored-add">Ignore</button>

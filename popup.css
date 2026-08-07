@@ -28,6 +28,7 @@ section {
 h2 { font-size: 14px; font-variant: small-caps; letter-spacing: 2px;
      color: #5d431f; border-bottom: 1px solid rgba(109,81,36,.4);
      padding-bottom: 4px; margin-bottom: 8px; }
+h2 .total { float: right; color: #9c3c34; font-weight: bold; }
 .hint { font-size: 11.5px; font-style: italic; color: #7a5b2e; margin-bottom: 6px; }
 
 .row { display: flex; align-items: center; justify-content: space-between;
@@ -60,6 +61,10 @@ a.btn-link {
 a.btn-link:hover { filter: brightness(1.15); }
 a.btn-link:active { transform: translateY(1px); }
 
+section.notice { background: rgba(156,60,52,.10); border-color: #9c3c34; }
+section.notice p { font-size: 12px; font-style: italic; color: #6b2f28;
+  margin-bottom: 6px; }
+
 .add-row { display: flex; gap: 6px; margin-bottom: 6px; }
 .add-row input { flex: 1; min-width: 0; }
 
@@ -69,11 +74,14 @@ a.btn-link:active { transform: translateY(1px); }
   gap: 8px; padding: 3px 0; border-bottom: 1px dashed rgba(109,81,36,.25);
 }
 .plain-list li:last-child, .site-list li:last-child { border-bottom: 0; }
-.site-list .site, .plain-list .site { overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap; }
+.site-list .site, .plain-list .site { flex: 1; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
 .mins { color: #6b4d22; white-space: nowrap; }
 .mins.over { color: #9c3c34; font-weight: bold; }
+.badge { font-size: 11px; font-style: italic; color: #7a5b2e; white-space: nowrap; }
 .remove { padding: 1px 8px; font-size: 11px; }
+.remove.armed { background: linear-gradient(180deg, #b0503f, #8d3a2c);
+  border-color: #6b2f28; }
 .empty { font-style: italic; color: #7a5b2e; justify-content: center; }
 
 .prayer-meta { display: block; font-size: 10.5px; color: #7a5b2e; font-style: italic; }

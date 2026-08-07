@@ -15,14 +15,17 @@
   const VISIT_GAP_MINUTES = 10;
   const BUBBLE_LINGER_MS = 20000;
   const CONTINUE_WAIT_SECONDS = 10;
+  const LEAVE_ANIM_MS = 460;
 
   const DEFAULT_SETTINGS = {
     enabled: true,
-    thresholdMinutes: 1,
+    thresholdMinutes: 15,
     scriptureIntervalMinutes: 2,
-    overlayFrequency: 'daily', // 'always' | 'daily' | 'never'
+    overlayFrequency: 'always', // 'always' (each fresh visit) | 'daily' | 'never'
+    overlayRepeatMinutes: 10, // scroll returns this many minutes after Continue (0 = off)
     blockAdult: true,
     showTimer: true,
+    sounds: true,
     jesusSize: 'medium', // 'small' | 'medium' | 'large'
     timerPosition: 'bottom-left', // 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
     customBlocked: [],
@@ -43,7 +46,9 @@
   let overlayShowing = false;
   let scriptureTimer = null;
   let scripturePending = false;
+  let overlayRepeatTimer = null;
   let bubbleHideTimer = null;
+  let paused = false; // the site was untracked/ignored while this tab was open
 
   // ---------- little helpers ----------
 
@@ -66,6 +71,16 @@
 
   const isReminderSite = () => (settings.reminderSites || []).includes(HOST);
 
+  // Your own machine is never watched — dev servers are work, not browsing.
+  function isLocalHost(host) {
+    return host === 'localhost' || host.endsWith('.localhost') ||
+      host === '0.0.0.0' || host === '::1' || host === '[::1]' ||
+      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  }
+
+  const isIgnoredHost = () =>
+    isLocalHost(HOST) || matchesList(HOST, settings.ignoredSites);
+
   const JESUS_SIZES = { small: 64, medium: 96, large: 144 };
   const jesusWidthPx = () => JESUS_SIZES[settings.jesusSize] || JESUS_SIZES.medium;
 
@@ -86,6 +101,51 @@
     await sset({ prayers });
   }
 
+  // ---------- little sounds ----------
+  // Synthesised on the spot — no audio files, no network, nothing to load.
+
+  let audioCtx = null;
+
+  // Each note: { f: hertz, at: seconds from now, dur: seconds, gain: 0-1 }.
+  const SOUND_SPAWN = [
+    { f: 587.33, at: 0, dur: 0.30, gain: 0.055 },  // D5
+    { f: 880.00, at: 0.09, dur: 0.34, gain: 0.045 }, // A5
+    { f: 1174.66, at: 0.18, dur: 0.46, gain: 0.03 }  // D6
+  ];
+  const SOUND_LEAVE = [
+    { f: 880.00, at: 0, dur: 0.22, gain: 0.045 },
+    { f: 587.33, at: 0.08, dur: 0.30, gain: 0.035 }
+  ];
+  const SOUND_CLICK = [{ f: 720, at: 0, dur: 0.06, gain: 0.05, type: 'triangle' }];
+
+  function playSound(notes) {
+    if (!settings.sounds) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      // Chrome keeps the context suspended until the page has been interacted
+      // with; if the resume is refused we simply stay quiet.
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      const t0 = audioCtx.currentTime;
+      for (const n of notes) {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = n.type || 'sine';
+        osc.frequency.setValueAtTime(n.f, t0 + n.at);
+        gain.gain.setValueAtTime(0.0001, t0 + n.at);
+        gain.gain.exponentialRampToValueAtTime(n.gain, t0 + n.at + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + n.at + n.dur);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(t0 + n.at);
+        osc.stop(t0 + n.at + n.dur + 0.03);
+      }
+    } catch (e) { /* audio is a garnish, never a requirement */ }
+  }
+
+  const clickSound = () => playSound(SOUND_CLICK);
+
   // ---------- styles ----------
 
   const CSS_TEXT = `
@@ -103,7 +163,32 @@
     .jz-img:active { cursor: grabbing; }
     @keyframes jz-bob { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
 
-    .jz-bubble { position: relative; width: min(300px, calc(100vw - 24px));
+    /* Arriving and departing. */
+    @keyframes jz-spawn {
+      0%   { opacity: 0; transform: translateY(16px) scale(.45); }
+      55%  { opacity: 1; transform: translateY(-7px) scale(1.09); }
+      75%  { transform: translateY(2px) scale(.98); }
+      100% { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @keyframes jz-leave {
+      0%   { opacity: 1; transform: translateY(0) scale(1); }
+      25%  { opacity: 1; transform: translateY(5px) scale(.93); }
+      100% { opacity: 0; transform: translateY(-30px) scale(.45); }
+    }
+    @keyframes jz-halo {
+      0%   { opacity: .95; transform: translate(-50%,-50%) scale(.15); }
+      100% { opacity: 0; transform: translate(-50%,-50%) scale(2.4); }
+    }
+    .jz-wrap.jz-spawning { animation: jz-spawn .6s cubic-bezier(.2,1.25,.4,1) both; }
+    .jz-wrap.jz-leaving { animation: jz-leave .46s ease-in both; pointer-events: none; }
+    .jz-halo { position: absolute; left: 50%; top: 55%; width: 170px; height: 170px;
+      border-radius: 50%; pointer-events: none; z-index: -1;
+      background: radial-gradient(circle, rgba(255,240,190,.9) 0%,
+        rgba(246,201,69,.35) 45%, rgba(246,201,69,0) 70%);
+      animation: jz-halo .75s ease-out both; }
+
+    .jz-bubble { position: absolute; left: 0; bottom: 100%;
+      width: min(300px, calc(100vw - 24px));
       margin-bottom: 14px; padding: 16px 22px;
       background: linear-gradient(160deg, #f6ead0 0%, #eeddb0 45%, #e7d19b 100%);
       border: 2px solid #7a5b2e; border-radius: 6px;
@@ -118,9 +203,20 @@
     .jz-tail { position: absolute; bottom: -8px; left: 50%; width: 14px; height: 14px;
       transform: translateX(-50%) rotate(45deg); background: #e7d19b;
       border-right: 2px solid #7a5b2e; border-bottom: 2px solid #7a5b2e; }
+    /* When there is no room above him the bubble hangs below instead. */
+    .jz-bubble.jz-below { bottom: auto; top: 100%; margin: 14px 0 0; }
+    .jz-bubble.jz-below .jz-tail { bottom: auto; top: -8px; background: #f6ead0;
+      border: 0; border-left: 2px solid #7a5b2e; border-top: 2px solid #7a5b2e; }
     .jz-bubble-text { white-space: pre-line; }
     .jz-ref { display: block; margin-top: 8px; font-style: italic; font-size: 12.5px;
       color: #6b4d22; letter-spacing: 1px; }
+    .jz-close { position: absolute; top: -11px; right: -13px; z-index: 2;
+      width: 24px; height: 24px; padding: 0; line-height: 20px; text-align: center;
+      font-size: 14px; cursor: pointer; color: #f7ecd2;
+      background: linear-gradient(180deg, #8a6733, #6b4d22);
+      border: 2px solid #4a3416; border-radius: 50%;
+      box-shadow: 0 2px 4px rgba(0,0,0,.4); }
+    .jz-close:hover { filter: brightness(1.2); }
 
     .jz-btn-row { display: flex; gap: 12px; margin-top: 14px; justify-content: center; }
     .jz-btn { font: inherit; font-size: 14px; padding: 6px 24px; cursor: pointer;
@@ -170,6 +266,9 @@
     .jz-msg-actions { text-align: center; margin-top: 8px; }
     .jz-ack { font-style: italic; margin-top: 10px; text-align: center; color: #5d431f; }
     .jz-count { margin-top: 16px; font-size: 13px; color: #6b4d22; letter-spacing: 1px; }
+    .jz-passes { margin: 12px auto 0; max-width: 44ch; font-size: 13px;
+      font-variant: small-caps; letter-spacing: 1.5px; color: #6b4d22; }
+    .jz-passes b { color: #9c3c34; font-size: 15px; }
 
     .jz-timer { position: fixed; z-index: 2147483647;
       padding: 5px 13px; font-size: 12.5px; letter-spacing: 1px; color: #3d2b12;
@@ -178,6 +277,12 @@
       box-shadow: inset 0 0 8px rgba(122,91,46,.3), 0 4px 10px rgba(0,0,0,.35);
       user-select: none; -webkit-user-select: none; cursor: default; }
     .jz-timer.jz-over { color: #9c3c34; font-weight: bold; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .jz-img { animation: none; }
+      .jz-halo { display: none; }
+      .jz-wrap.jz-spawning, .jz-wrap.jz-leaving { animation-duration: .01ms; }
+    }
   `;
 
   function guardKeys(shadow) {
@@ -223,6 +328,13 @@
     img.src = chrome.runtime.getURL('assets/jesus.png');
     img.style.width = jesusWidthPx() + 'px';
     img.title = 'Drag me around. Double-click to hide me until your next visit.';
+    // His height is unknown until the sprite lands; re-settle once it has.
+    img.addEventListener('load', () => {
+      if (!ui || ui.wrap !== wrap) return; // a later companion took his place
+      const left = parseFloat(wrap.style.left);
+      if (Number.isFinite(left)) setPos(left, parseFloat(wrap.style.top) || 0);
+      layoutBubble();
+    });
 
     wrap.appendChild(bubble);
     wrap.appendChild(img);
@@ -232,15 +344,62 @@
     ui = { root, shadow, wrap, img, bubble };
     makeDraggable(wrap, img);
     restorePosition(wrap);
+    animateSpawn(wrap);
 
     img.addEventListener('dblclick', () => {
-      if (!promptShowing && !overlayShowing) wrap.classList.add('jz-hidden');
+      if (!promptShowing && !overlayShowing) hideJesus();
     });
     return ui;
   }
 
-  function removeJesus() {
-    if (ui) { ui.root.remove(); ui = null; }
+  // He does not blink into existence — he arrives.
+  function animateSpawn(wrap) {
+    wrap.classList.remove('jz-leaving');
+    wrap.classList.add('jz-spawning');
+    const halo = document.createElement('i');
+    halo.className = 'jz-halo';
+    wrap.appendChild(halo);
+    setTimeout(() => halo.remove(), 800);
+    setTimeout(() => wrap.classList.remove('jz-spawning'), 650);
+    playSound(SOUND_SPAWN);
+  }
+
+  // Bring him back after a double-click dismissal, with the same entrance.
+  function showJesus() {
+    const u = ensureJesus();
+    if (u.wrap.classList.contains('jz-hidden')) {
+      u.wrap.classList.remove('jz-hidden');
+      animateSpawn(u.wrap);
+    }
+    return u;
+  }
+
+  // Fades him out, but keeps him around to be summoned again.
+  function hideJesus() {
+    if (!ui || ui.wrap.classList.contains('jz-hidden')) return;
+    const wrap = ui.wrap;
+    hideBubble();
+    wrap.classList.remove('jz-spawning');
+    wrap.classList.add('jz-leaving');
+    playSound(SOUND_LEAVE);
+    setTimeout(() => {
+      wrap.classList.remove('jz-leaving');
+      wrap.classList.add('jz-hidden');
+    }, LEAVE_ANIM_MS);
+  }
+
+  function removeJesus(instant) {
+    if (!ui) return;
+    const gone = ui;
+    ui = null;
+    if (instant || gone.wrap.classList.contains('jz-hidden')) {
+      gone.root.remove();
+      return;
+    }
+    gone.wrap.classList.remove('jz-spawning');
+    gone.wrap.classList.add('jz-leaving');
+    playSound(SOUND_LEAVE);
+    setTimeout(() => gone.root.remove(), LEAVE_ANIM_MS);
   }
 
   // ---------- the on-page timer chip ----------
@@ -291,14 +450,28 @@
 
   function setPos(x, y) {
     if (!ui) return;
+    // The bubble floats free of the layout, so the wrap is only as tall as he is.
+    const h = ui.wrap.offsetHeight || 120;
     const maxX = Math.max(0, window.innerWidth - 110);
-    const maxY = Math.max(0, window.innerHeight - 150);
+    const maxY = Math.max(0, window.innerHeight - h);
     x = Math.min(Math.max(-30, x), maxX);
     y = Math.min(Math.max(0, y), maxY);
     ui.wrap.style.left = x + 'px';
     ui.wrap.style.top = y + 'px';
     ui.wrap.style.right = 'auto';
     ui.wrap.style.bottom = 'auto';
+    layoutBubble();
+  }
+
+  // Back to the corner he started in (the popup's Reset button, and any tab
+  // that hears the saved spot being cleared).
+  function resetPosition() {
+    if (!ui) return;
+    ui.wrap.style.left = '';
+    ui.wrap.style.top = '';
+    ui.wrap.style.right = '';
+    ui.wrap.style.bottom = '';
+    layoutBubble();
   }
 
   async function restorePosition(wrap) {
@@ -344,16 +517,82 @@
     if (bubbleHideTimer) { clearTimeout(bubbleHideTimer); bubbleHideTimer = null; }
   }
 
+  // Where he stands, ignoring any spawn/leave transform mid-flight — a
+  // measured rect would be mid-animation and put the bubble in the wrong place.
+  function wrapBox() {
+    const wrap = ui.wrap;
+    const width = wrap.offsetWidth || 150;
+    const height = wrap.offsetHeight || 120;
+    const sl = parseFloat(wrap.style.left);
+    const stp = parseFloat(wrap.style.top);
+    return {
+      width, height,
+      left: Number.isFinite(sl) ? sl : Math.max(0, window.innerWidth - 80 - width),
+      top: Number.isFinite(stp) ? stp : Math.max(0, window.innerHeight - 16 - height)
+    };
+  }
+
+  // The bubble sits outside the flow, anchored to him — so speaking never
+  // shoves him down the page, however low he is standing.
+  function layoutBubble() {
+    if (!ui) return;
+    const { bubble } = ui;
+    if (bubble.classList.contains('jz-hidden')) return;
+    const w = wrapBox();
+    const bw = bubble.offsetWidth;
+    const bh = bubble.offsetHeight;
+
+    // Above him by default; below when the top of the window is in the way.
+    bubble.classList.toggle('jz-below', w.top - bh - 14 < 8);
+
+    // Keep the parchment on screen, then let the tail chase him.
+    const centre = w.left + w.width / 2;
+    const room = Math.max(8, window.innerWidth - bw - 8);
+    const left = Math.min(Math.max(8, centre - bw / 2), room);
+    bubble.style.left = (left - w.left) + 'px';
+    const tail = bubble.querySelector('.jz-tail');
+    if (tail) {
+      const tx = Math.min(Math.max(16, centre - left), Math.max(16, bw - 16));
+      tail.style.left = tx + 'px';
+    }
+  }
+
+  function hideBubble() {
+    clearBubbleTimer();
+    if (ui) ui.bubble.classList.add('jz-hidden');
+    window.removeEventListener('keydown', onBubbleKey, true);
+  }
+
+  function onBubbleKey(e) {
+    // Let the page have the key too — we only take our bubble down.
+    if (e.key === 'Escape') hideBubble();
+  }
+
   function bubbleBase() {
-    const { wrap, bubble } = ensureJesus();
+    const { wrap, bubble } = showJesus();
     wrap.classList.remove('jz-hidden');
     clearBubbleTimer();
+    // Whatever was in here is gone, and so is its Esc handler.
+    window.removeEventListener('keydown', onBubbleKey, true);
     bubble.innerHTML = '';
     const tail = document.createElement('i');
     tail.className = 'jz-tail';
     bubble.appendChild(tail);
     bubble.classList.remove('jz-hidden');
     return bubble;
+  }
+
+  // A dismiss button, so a verse never has to be waited out.
+  function addBubbleCloser(bubble) {
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'jz-close';
+    x.textContent = '✕';
+    x.title = 'Dismiss (Esc)';
+    x.setAttribute('aria-label', 'Dismiss');
+    x.addEventListener('click', () => { clickSound(); hideBubble(); });
+    bubble.appendChild(x);
+    window.addEventListener('keydown', onBubbleKey, true);
   }
 
   function showBubbleText(text, ref, lingerMs) {
@@ -368,8 +607,10 @@
       r.textContent = '— ' + ref;
       bubble.appendChild(r);
     }
+    addBubbleCloser(bubble);
+    layoutBubble();
     if (lingerMs) {
-      bubbleHideTimer = setTimeout(() => bubble.classList.add('jz-hidden'), lingerMs);
+      bubbleHideTimer = setTimeout(hideBubble, lingerMs);
     }
   }
 
@@ -387,10 +628,12 @@
         b.type = 'button';
         b.className = 'jz-btn';
         b.textContent = label;
-        b.addEventListener('click', () => resolve(label), { once: true });
+        b.addEventListener('click', () => { clickSound(); resolve(label); }, { once: true });
         row.appendChild(b);
       }
       bubble.appendChild(row);
+      // No closer here: a question waits for its answer.
+      layoutBubble();
     });
   }
 
@@ -420,6 +663,7 @@
     send.addEventListener('click', async () => {
       const text = ta.value.trim();
       if (!text) return;
+      clickSound();
       send.disabled = true;
       try { await savePrayer(text); } catch (e) {}
       const ack = document.createElement('div');
@@ -473,6 +717,9 @@
   function bigJesusImg() {
     const img = el('img', 'jz-big-img');
     img.alt = 'Jesus';
+    // Sites with a tight img-src (Reddit allows only redditstatic.com) can
+    // refuse our own artwork; a scroll without the portrait beats a broken icon.
+    img.addEventListener('error', () => img.remove());
     img.src = chrome.runtime.getURL('assets/jesus.png');
     return img;
   }
@@ -495,6 +742,9 @@
         'Lay down your burden — give your power to Jesus, and you will find rest.'));
       const s = JESUSFY_SCRIPTURES[0];
       scroll.appendChild(el('p', 'jz-verse', '“' + s.text + '” — ' + s.ref));
+      const passes = el('p', 'jz-passes');
+      scroll.appendChild(passes);
+      renderBypassLine(passes);
       scroll.appendChild(el('hr', 'jz-divider'));
       scroll.appendChild(buildPrayerBox());
 
@@ -521,9 +771,12 @@
       }, 1000);
 
       cont.addEventListener('click', () => {
+        clickSound();
         overlay.remove();
         lockScroll(false);
         overlayShowing = false;
+        stampOverlayClosed();
+        scheduleOverlayRepeat();
         resolve();
       }, { once: true });
 
@@ -534,13 +787,72 @@
     });
   }
 
+  // How often this scroll has been walked past on this site.
+  async function renderBypassLine(node) {
+    let st = {};
+    try {
+      const data = await sget(['promptState']);
+      st = (data.promptState || {})[HOST] || {};
+    } catch (e) { return; }
+    const total = Number(st.bypassCount) || 0;
+    const today = st.bypassDate === dayKey() ? (Number(st.bypassToday) || 0) : 0;
+    node.textContent = '';
+    if (!total) {
+      node.textContent = 'This is the first time this scroll has found you on ' + HOST + '.';
+      return;
+    }
+    const times = el('b', null, total + (total === 1 ? ' time' : ' times'));
+    node.appendChild(document.createTextNode('You have walked past this scroll '));
+    node.appendChild(times);
+    node.appendChild(document.createTextNode(
+      ' on ' + HOST + (today ? ' — ' + today + ' today.' : '.')));
+  }
+
+  // ---------- the returning scroll ----------
+
+  async function stampOverlayClosed() {
+    try {
+      const data = await sget(['promptState']);
+      const ps = data.promptState || {};
+      const st = ps[HOST] || {};
+      const today = dayKey();
+      st.lastOverlayAt = Date.now();
+      st.lastOverlayDate = today;
+      // Pressing Continue is a bypass, and the scroll remembers every one.
+      st.bypassCount = (Number(st.bypassCount) || 0) + 1;
+      st.bypassToday = (st.bypassDate === today ? (Number(st.bypassToday) || 0) : 0) + 1;
+      st.bypassDate = today;
+      ps[HOST] = st;
+      await sset({ promptState: ps });
+    } catch (e) {}
+  }
+
+  // The scroll returns overlayRepeatMinutes after Continue, for as long as
+  // the user stays on a reminder site (Every-visit mode only).
+  function scheduleOverlayRepeat(delayMs) {
+    if (overlayRepeatTimer) { clearTimeout(overlayRepeatTimer); overlayRepeatTimer = null; }
+    const mins = Number(settings.overlayRepeatMinutes);
+    if (!mins || mins <= 0) return;
+    if (settings.overlayFrequency !== 'always' || !isReminderSite() || pageBlocked) return;
+    const wait = Math.max(5000, delayMs === undefined ? mins * 60 * 1000 : delayMs);
+    overlayRepeatTimer = setTimeout(async () => {
+      overlayRepeatTimer = null;
+      if (pageBlocked) return;
+      if (promptShowing || overlayShowing || document.visibilityState !== 'visible') {
+        scheduleOverlayRepeat(30 * 1000); // not a good moment — try again soon
+        return;
+      }
+      await showLoveOverlay(); // its Continue button schedules the next return
+    }, wait);
+  }
+
   // ---------- the hard block (adult sites) ----------
 
   function blockPage() {
     if (pageBlocked) return;
     pageBlocked = true;
     console.info('[Jesusfy] Blocking ' + HOST + '.');
-    removeJesus();
+    removeJesus(true);
     removeTimer();
     try { window.stop(); } catch (e) {}
 
@@ -570,8 +882,8 @@
     const leave = el('button', 'jz-btn', 'Deliver me from temptation');
     leave.type = 'button';
     leave.addEventListener('click', () => {
-      try { location.replace('https://www.google.com'); }
-      catch (e) { location.href = 'https://www.google.com'; }
+      try { location.replace('https://www.bible.com/'); }
+      catch (e) { location.href = 'https://www.bible.com/'; }
     });
     actions.appendChild(leave);
     scroll.appendChild(actions);
@@ -580,13 +892,23 @@
     const ta = scroll.querySelector('.jz-textarea');
     if (ta) setTimeout(() => { try { ta.focus(); } catch (e) {} }, 80);
 
+    // window.stop() usually lands mid-<head> on sites with a huge one (YouTube
+    // keeps its <body> some 688KB in, Reddit is much the same). The parser then
+    // never makes a <body>, and the stylesheets it left in flight render-block
+    // the whole document — the overlay sits in the DOM and never paints, which
+    // is the blank page. So we clear the aborted document and give it a body of
+    // our own: nothing is left to block the paint, and the site is truly gone
+    // rather than merely covered up.
+    const stage = document.createElement('body');
     const attach = () => {
-      if (!root.isConnected && document.documentElement) {
-        document.documentElement.appendChild(root);
+      const de = document.documentElement;
+      if (!de) return;
+      for (const node of Array.from(de.childNodes)) {
+        if (node !== stage) node.remove();
       }
-      if (document.documentElement) {
-        document.documentElement.style.overflow = 'hidden';
-      }
+      if (!stage.isConnected) de.appendChild(stage);
+      if (!root.isConnected) stage.appendChild(root);
+      de.style.cssText = 'overflow:hidden;background:#090502;';
     };
     attach();
 
@@ -665,6 +987,7 @@
       st.answer = 'reminders';
       st.lastAnsweredDate = dayKey();
       st.lastOverlayDate = dayKey();
+      st.lastOverlayAt = Date.now();
       ps[HOST] = st;
       await sset({ settings, promptState: ps });
     } catch (e) {}
@@ -689,7 +1012,7 @@
   }
 
   async function evaluate(todaySeconds) {
-    if (promptShowing || overlayShowing) return;
+    if (promptShowing || overlayShowing || paused) return;
     if (isReminderSite()) return;
     if (todaySeconds < Math.max(1, Number(settings.thresholdMinutes) || 1) * 60) return;
 
@@ -706,7 +1029,7 @@
 
   function startHeartbeat() {
     setInterval(async () => {
-      if (pageBlocked) return;
+      if (pageBlocked || paused) return;
       if (document.visibilityState !== 'visible') return;
       try {
         const data = await sget(['usage', 'sessions']);
@@ -759,15 +1082,31 @@
       const sameVisit = Date.now() - lastSeen < VISIT_GAP_MINUTES * 60 * 1000;
       sessions[HOST] = Date.now();
 
+      // A deliberate refresh reopens the scroll; a link click does not.
+      const nav = (performance.getEntriesByType &&
+        performance.getEntriesByType('navigation')[0]) || null;
+      const wasReload = !!nav && nav.type === 'reload';
+
       const ps = data.promptState || {};
       const st = ps[HOST] || {};
       const today = dayKey();
       const show = freq === 'daily'
         ? st.lastOverlayDate !== today
-        : !sameVisit; // 'always' = each fresh visit, never in-site navigation
-      if (!show) { await sset({ sessions }); return; }
+        : (!sameVisit || wasReload); // 'always' = fresh visits and refreshes
+      if (!show) {
+        await sset({ sessions });
+        // Resume the returning-scroll countdown across in-site navigation.
+        const mins = Number(settings.overlayRepeatMinutes);
+        if (mins > 0) {
+          const lastAt = Number(st.lastOverlayAt) || 0;
+          const remaining = lastAt ? (lastAt + mins * 60 * 1000 - Date.now()) : undefined;
+          scheduleOverlayRepeat(remaining);
+        }
+        return;
+      }
 
       st.lastOverlayDate = today;
+      st.lastOverlayAt = Date.now();
       ps[HOST] = st;
       await sset({ promptState: ps, sessions });
     } catch (e) { return; }
@@ -777,8 +1116,22 @@
   // ---------- main ----------
 
   function isBlockedNow() {
+    if (isLocalHost(HOST)) return false; // never shield your own dev servers
     return (settings.blockAdult && jesusfyIsAdultHost(HOST)) ||
       matchesList(HOST, settings.customBlocked);
+  }
+
+  // The site was untracked (or ignored) from the popup while this tab was
+  // open: he leaves at once, and nothing more is recorded here.
+  function goQuiet(reason) {
+    if (paused) return;
+    paused = true;
+    console.info('[Jesusfy] ' + HOST + ' is ' + reason + ' — standing down.');
+    if (scriptureTimer) { clearInterval(scriptureTimer); scriptureTimer = null; }
+    if (overlayRepeatTimer) { clearTimeout(overlayRepeatTimer); overlayRepeatTimer = null; }
+    clearBubbleTimer();
+    removeTimer();
+    removeJesus();
   }
 
   // If the site's time today is already past the limit, ask right away
@@ -798,6 +1151,14 @@
       settings = Object.assign({}, DEFAULT_SETTINGS, data.settings || {});
     } catch (e) { return; }
 
+    // One-time: early installs saved the old once-a-day default; the product
+    // default is now a scroll on every fresh visit.
+    if (!settings.freqMigrated) {
+      if (settings.overlayFrequency === 'daily') settings.overlayFrequency = 'always';
+      settings.freqMigrated = true;
+      try { await sset({ settings }); } catch (e) {}
+    }
+
     // Let the popup ask how things stand here, and summon Jesus on demand.
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!msg || typeof msg !== 'object') return;
@@ -808,11 +1169,12 @@
           version: (chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '?',
           blocked: pageBlocked,
           enabled: !!settings.enabled,
-          ignored: matchesList(HOST, settings.ignoredSites),
+          ignored: isIgnoredHost(),
+          alwaysIgnored: isLocalHost(HOST),
           reminder: isReminderSite()
         });
       } else if (msg.type === 'jesusfy-summon') {
-        if (!pageBlocked && !promptShowing && !overlayShowing) runPromptFlow();
+        if (!pageBlocked && !paused && !promptShowing && !overlayShowing) runPromptFlow();
         sendResponse({ ok: true });
       }
     });
@@ -820,12 +1182,31 @@
     // React to settings saved from the popup — including blocking this very
     // tab the moment the site is added to a block list.
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== 'local' || !changes.settings) return;
+      if (area !== 'local') return;
+
+      // The saved spot was cleared: back to the corner he started in.
+      if (changes.jesusPos) {
+        const pos = changes.jesusPos.newValue;
+        if (pos && typeof pos.x === 'number') setPos(pos.x, pos.y);
+        else resetPosition();
+      }
+
+      if (!changes.settings) return;
       settings = Object.assign({}, DEFAULT_SETTINGS, changes.settings.newValue || {});
       if (isBlockedNow()) blockPage();
+      if (isIgnoredHost()) goQuiet('on the ignored list');
       if (!settings.showTimer) removeTimer();
       if (timerUi) applyTimerPosition(timerUi.chip);
       if (ui) ui.img.style.width = jesusWidthPx() + 'px';
+      if (overlayRepeatTimer) scheduleOverlayRepeat(); // pick up new interval
+    });
+
+    // Keep him and his bubble on screen when the window changes shape.
+    window.addEventListener('resize', () => {
+      if (!ui) return;
+      const left = parseFloat(ui.wrap.style.left);
+      if (Number.isFinite(left)) setPos(left, parseFloat(ui.wrap.style.top) || 0);
+      else layoutBubble();
     });
 
     if (isBlockedNow()) { blockPage(); return; }
@@ -835,7 +1216,14 @@
       console.info('[Jesusfy] v' + version + ' — disabled in settings, resting.');
       return;
     }
+    if (isLocalHost(HOST)) {
+      paused = true;
+      console.info('[Jesusfy] v' + version + ' — ' + HOST +
+        ' is your own machine, always left alone.');
+      return;
+    }
     if (matchesList(HOST, settings.ignoredSites)) {
+      paused = true;
       console.info('[Jesusfy] v' + version + ' — ' + HOST + ' is on the ignored list.');
       return;
     }
