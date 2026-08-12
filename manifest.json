@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Jesusfy",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "A pixel companion who watches your browsing, shares scripture, and shields you from temptation. All data stays on your device.",
   "permissions": ["storage", "activeTab"],
   "icons": {

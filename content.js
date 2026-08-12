@@ -233,6 +233,13 @@
       background: radial-gradient(ellipse at center, rgba(26,17,6,.94), rgba(9,5,2,.985));
       animation: jz-fade .5s ease; }
     @keyframes jz-fade { from { opacity: 0; } }
+    /* <dialog> shown via showModal() renders in the browser's top layer —
+       always above ordinary page content, no matter what z-index or
+       stacking-context tricks the page's own CSS plays. Just strip the
+       UA chrome that comes with the element. */
+    dialog.jz-overlay { border: 0; max-width: none; max-height: none;
+      width: 100%; height: 100%; color: inherit; }
+    dialog.jz-overlay::backdrop { background: transparent; }
 
     .jz-scrollwrap { position: relative; width: min(560px, 94vw); }
     .jz-rod { position: absolute; left: -16px; right: -16px; height: 18px; z-index: 1;
@@ -848,21 +855,80 @@
 
   // ---------- the hard block (adult sites) ----------
 
+  function stopMediaEl(m) {
+    try {
+      m.pause();
+      m.muted = true;
+      m.removeAttribute('autoplay');
+      m.currentTime = 0;
+    } catch (e) {}
+  }
+
   function blockPage() {
     if (pageBlocked) return;
     pageBlocked = true;
     console.info('[Jesusfy] Blocking ' + HOST + '.');
     removeJesus(true);
     removeTimer();
-    try { window.stop(); } catch (e) {}
 
+    // We used to window.stop() the page here, then patch around the fact that
+    // an aborted parse often never produces a <body> (the parser gives up
+    // mid-<head> on sites with a big one), leaving render-blocking stylesheets
+    // in flight and our overlay stuck in a document that never painted — a
+    // blank page with no message. Letting the page load normally and only
+    // then injecting the overlay sidesteps that race entirely.
+    if (document.readyState === 'complete') {
+      showBlockOverlay();
+    } else {
+      window.addEventListener('load', showBlockOverlay, { once: true });
+    }
+
+    // Give video/audio a second — long enough not to race the page's own
+    // setup, short enough that nothing plays for long behind the overlay —
+    // then cut off anything playing and keep it off from then on.
+    setTimeout(() => {
+      try { document.querySelectorAll('video, audio').forEach(stopMediaEl); } catch (e) {}
+      document.addEventListener('play', (e) => {
+        const t = e.target;
+        if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) stopMediaEl(t);
+      }, true);
+    }, 1000);
+  }
+
+  // A <dialog>, not a plain positioned div — some sites (Reddit among them)
+  // ship CSS that puts their own UI in a stacking context our overlay can
+  // never out-z-index from inside the normal document tree. showModal()
+  // promotes the dialog to the browser's top layer instead, which always
+  // paints above regular content regardless of any of that.
+  function buildBlockOverlay() {
+    const overlay = document.createElement('dialog');
+    overlay.className = 'jz-overlay';
+    const scrollwrap = document.createElement('div');
+    scrollwrap.className = 'jz-scrollwrap';
+    const rodTop = document.createElement('i');
+    rodTop.className = 'jz-rod jz-rod-top';
+    const rodBottom = document.createElement('i');
+    rodBottom.className = 'jz-rod jz-rod-bottom';
+    const scroll = document.createElement('div');
+    scroll.className = 'jz-scroll';
+    scrollwrap.appendChild(rodTop);
+    scrollwrap.appendChild(scroll);
+    scrollwrap.appendChild(rodBottom);
+    overlay.appendChild(scrollwrap);
+    // Escape closing the dialog is native <dialog> behaviour; a hard block
+    // isn't something to Esc past.
+    overlay.addEventListener('cancel', (e) => e.preventDefault());
+    return { overlay, scroll };
+  }
+
+  function showBlockOverlay() {
     const root = document.createElement('jesusfy-block');
     root.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;';
     const shadow = root.attachShadow({ mode: 'open' });
     applyStyles(shadow);
     guardKeys(shadow);
 
-    const { overlay, scroll } = buildScrollOverlay();
+    const { overlay, scroll } = buildBlockOverlay();
     overlay.style.background = 'rgba(9,5,2,0.99)';
 
     scroll.appendChild(bigJesusImg());
@@ -889,34 +955,24 @@
     scroll.appendChild(actions);
 
     shadow.appendChild(overlay);
+    document.documentElement.appendChild(root);
+    try { overlay.showModal(); } catch (e) {}
+    lockScroll(true);
     const ta = scroll.querySelector('.jz-textarea');
     if (ta) setTimeout(() => { try { ta.focus(); } catch (e) {} }, 80);
 
-    // window.stop() usually lands mid-<head> on sites with a huge one (YouTube
-    // keeps its <body> some 688KB in, Reddit is much the same). The parser then
-    // never makes a <body>, and the stylesheets it left in flight render-block
-    // the whole document — the overlay sits in the DOM and never paints, which
-    // is the blank page. So we clear the aborted document and give it a body of
-    // our own: nothing is left to block the paint, and the site is truly gone
-    // rather than merely covered up.
-    const stage = document.createElement('body');
-    const attach = () => {
-      const de = document.documentElement;
-      if (!de) return;
-      for (const node of Array.from(de.childNodes)) {
-        if (node !== stage) node.remove();
-      }
-      if (!stage.isConnected) de.appendChild(stage);
-      if (!root.isConnected) stage.appendChild(root);
-      de.style.cssText = 'overflow:hidden;background:#090502;';
+    // Some sites (SPAs especially) re-render large chunks of the document
+    // after load; keep the overlay in place — and in the top layer — if
+    // that ever knocks it loose (removing a dialog from the document closes
+    // it, so it needs both re-attaching and re-opening).
+    const ensureAttached = () => {
+      if (!root.isConnected) document.documentElement.appendChild(root);
+      if (!overlay.open) { try { overlay.showModal(); } catch (e) {} }
     };
-    attach();
-
-    // Keep the page from removing the overlay.
     try {
-      new MutationObserver(attach).observe(document.documentElement, { childList: true });
+      new MutationObserver(ensureAttached).observe(document.documentElement, { childList: true });
     } catch (e) {}
-    setInterval(attach, 1500);
+    setInterval(ensureAttached, 1500);
   }
 
   // ---------- scriptures ----------
